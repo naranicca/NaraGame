@@ -26,6 +26,7 @@
 #include "scene/ScriptComponent.h"
 #include "scene/Rigidbody2DComponent.h"
 #include "scene/SpriteRendererComponent.h"
+#include "scene/TextComponent.h"
 #include "scene/TransformComponent.h"
 #include "scene/TilemapComponent.h"
 #include "scripting/ScriptHost.h"
@@ -75,8 +76,10 @@ struct SpriteDraw {
     const SceneEditor::Entity* entity = nullptr;
     const SceneEditor::SpriteRendererComponent* sprite = nullptr;
     const SceneEditor::TilemapComponent* tilemap = nullptr;
+    const SceneEditor::TextComponent* text = nullptr;
     WorldTransform world;
     int layer = 0;
+    bool ySort = false;
 };
 
 class ProjectPlayer final : public NaraGame::Application {
@@ -167,10 +170,18 @@ protected:
         std::stable_sort(draws.begin(), draws.end(),
             [](const SpriteDraw& a, const SpriteDraw& b) {
                 if (a.layer != b.layer) return a.layer < b.layer;
+                // Sort-by-Y layers order by world Y (ascending -- smaller
+                // Y, further back, draws first) instead of the manual
+                // Order in Layer field -- matches the editor preview.
+                if (a.ySort && b.ySort) {
+                    return a.world.position.y < b.world.position.y;
+                }
                 const int ao = a.sprite ? a.sprite->orderInLayer
-                                        : a.tilemap->orderInLayer;
+                              : a.tilemap ? a.tilemap->orderInLayer
+                                          : a.text->orderInLayer;
                 const int bo = b.sprite ? b.sprite->orderInLayer
-                                        : b.tilemap->orderInLayer;
+                              : b.tilemap ? b.tilemap->orderInLayer
+                                          : b.text->orderInLayer;
                 return ao < bo;
             });
 
@@ -185,7 +196,8 @@ protected:
         m_renderer.Begin(camera);
         for (const SpriteDraw& draw : draws) {
             if (draw.sprite) DrawSprite(draw);
-            else DrawTilemap(draw);
+            else if (draw.tilemap) DrawTilemap(draw);
+            else DrawText(draw);
         }
         m_renderer.End();
     }
@@ -851,13 +863,22 @@ private:
             }
             if (const auto* sprite = entity->GetComponent<
                     SceneEditor::SpriteRendererComponent>(); sprite != nullptr) {
-                draws.push_back({entity, sprite, nullptr, world,
-                    m_project.LayerPriority(sprite->sortingLayer)});
+                draws.push_back({entity, sprite, nullptr, nullptr, world,
+                    m_project.LayerPriority(sprite->sortingLayer),
+                    m_project.IsYSortLayer(sprite->sortingLayer)});
             }
             if (const auto* tilemap = entity->GetComponent<
                     SceneEditor::TilemapComponent>(); tilemap != nullptr) {
-                draws.push_back({entity, nullptr, tilemap, world,
-                    m_project.LayerPriority(tilemap->sortingLayer)});
+                draws.push_back({entity, nullptr, tilemap, nullptr, world,
+                    m_project.LayerPriority(tilemap->sortingLayer),
+                    m_project.IsYSortLayer(tilemap->sortingLayer)});
+            }
+            if (const auto* text = entity->GetComponent<
+                    SceneEditor::TextComponent>();
+                text != nullptr && !text->text.empty()) {
+                draws.push_back({entity, nullptr, nullptr, text, world,
+                    m_project.LayerPriority(text->sortingLayer),
+                    m_project.IsYSortLayer(text->sortingLayer)});
             }
         }
         for (SceneEditor::EntityId child : entity->children) {
@@ -929,6 +950,60 @@ private:
             draw.world.position + Rotate(pivotOffset, draw.world.rotation),
             size, draw.world.rotation * 3.14159265358979323846f / 180.0f,
             region, draw.sprite->color);
+    }
+
+    // Finds the sub-sprite named by a character's decimal ASCII code
+    // (TextComponent's glyph-naming convention) inside a font atlas's
+    // sprite sheet. Returns nullptr when the atlas has no matching
+    // glyph slice.
+    static const SceneEditor::SubSprite* FindGlyphSprite(
+            const SceneEditor::TextureImportSettings& imp, char ch) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "%d", int(static_cast<unsigned char>(ch)));
+        for (const SceneEditor::SubSprite& s : imp.spriteSheet.sprites) {
+            if (s.name == buf) return &s;
+        }
+        return nullptr;
+    }
+
+    void DrawText(const SpriteDraw& draw) {
+        const auto* entry = m_assets.FindByGuid(draw.text->font);
+        NaraGame::RHITexture* texture =
+            m_assets.GetTexture(GetDevice(), draw.text->font);
+        if (entry == nullptr || texture == nullptr) return;
+        SceneEditor::TextureImportSettings settings;
+        settings.FromJson(entry->importSettings);
+
+        const auto& t = *draw.text;
+        const int n = int(t.text.size());
+        const float cellW = t.glyphSize.x + t.spacing;
+        const float totalW = n * t.glyphSize.x + (n - 1) * t.spacing;
+        float shift = 0.0f;
+        if (t.align == SceneEditor::TextAlign::Center) shift = -totalW * 0.5f;
+        else if (t.align == SceneEditor::TextAlign::Right) shift = -totalW;
+
+        auto corner = [&](float lx, float ly) {
+            const NaraGame::Vec2 scaled{lx * draw.world.scale.x,
+                                         ly * draw.world.scale.y};
+            return draw.world.position + Rotate(scaled, draw.world.rotation);
+        };
+        for (int i = 0; i < n; ++i) {
+            const SceneEditor::SubSprite* g = FindGlyphSprite(settings, t.text[i]);
+            if (!g) continue;
+            const NaraGame::Vec4 uv{
+                float(g->x) / texture->Width(),
+                float(g->y) / texture->Height(),
+                float(g->x + g->w) / texture->Width(),
+                float(g->y + g->h) / texture->Height()};
+            const float cellLeft = shift + i * cellW;
+            const float l = cellLeft;
+            const float r = cellLeft + t.glyphSize.x;
+            const float b = -t.glyphSize.y * 0.5f;
+            const float top = t.glyphSize.y * 0.5f;
+            m_renderer.DrawQuad(corner(l, top), corner(r, top),
+                                corner(r, b), corner(l, b),
+                                texture, t.color, uv);
+        }
     }
 
     void DrawTilemap(const SpriteDraw& draw) {

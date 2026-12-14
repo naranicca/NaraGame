@@ -51,6 +51,7 @@ set(NARAGAME_PROJECT_RUNTIME_SOURCES
     ${EDITOR_SRC}/scene/LuaComponent.cpp
     ${EDITOR_SRC}/scene/SplashScreenComponent.cpp
     ${EDITOR_SRC}/scene/SpriteRendererComponent.cpp
+    ${EDITOR_SRC}/scene/TextComponent.cpp
     ${EDITOR_SRC}/scene/TilemapComponent.cpp
     ${EDITOR_SRC}/scene/TransformComponent.cpp
     ${EDITOR_SRC}/scripting/ScriptHost.cpp)

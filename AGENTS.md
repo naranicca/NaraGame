@@ -46,6 +46,17 @@ NaraGame은 C++20과 CMake로 작성된 2D 게임 엔진 및 Unity 스타일 편
 - Build 팝업의 자동 가로 확장 문제 수정
 - 플레이 중 포커스된 Viewport/Game 창이 키보드 입력을 소유하여 방향키와
   스페이스가 편집기 버튼의 포커스 이동이나 활성화로 이어지지 않음
+- Sorting Layers에 레이어별 "Sort by Y" 옵션 추가 (월드 Y 기준 자동
+  깊이 정렬, 아이소메트릭/탑다운용) -- Editor와 Player 양쪽 렌더링에 반영
+- 최소 UI: `TextComponent`(비트맵 폰트 텍스트, 에디터+플레이어 렌더링)와
+  `camera.screen_to_world`, `ui.hit_test` Lua 바인딩 추가 (문서:
+  [LUA-SCRIPTING.md](docs/LUA-SCRIPTING.md)의 `text.*`/`ui.*` 절)
+- `tilemap.*` Lua 바인딩 추가 (`get_tile`/`set_tile`/`clear_tile`/
+  `has_tile`/`world_to_cell`) -- 플랫포머의 "블록 깨기" 같은 런타임
+  타일 변경을 Tilemap 엔티티 추가 없이 지원. `cells`는 렌더링/물리가
+  매 프레임 다시 읽으므로 추가 무효화(invalidate) 호출이 필요 없다
+  (문서: [LUA-SCRIPTING.md](docs/LUA-SCRIPTING.md)의 `tilemap.*` 절,
+  [samples/platformer/README.md](samples/platformer/README.md) 21절)
 
 ## 튜토리얼과 샘플
 

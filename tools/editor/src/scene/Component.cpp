@@ -14,6 +14,7 @@
 #include "ScriptComponent.h"
 #include "SplashScreenComponent.h"
 #include "SpriteRendererComponent.h"
+#include "TextComponent.h"
 #include "TilemapComponent.h"
 #include "TransformComponent.h"
 
@@ -84,6 +85,8 @@ void RegisterBuiltinComponents() {
                [] { return std::make_unique<CameraComponent>(); });
     r.Register(SplashScreenComponent::StaticTypeName(),
                [] { return std::make_unique<SplashScreenComponent>(); });
+    r.Register(TextComponent::StaticTypeName(),
+               [] { return std::make_unique<TextComponent>(); });
 }
 
 } // namespace SceneEditor

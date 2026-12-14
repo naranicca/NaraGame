@@ -15,6 +15,7 @@
 #include "../scene/Scene.h"
 #include "../scene/ScriptComponent.h"
 #include "../scene/SpriteRendererComponent.h"
+#include "../scene/TextComponent.h"
 #include "../scene/TilemapComponent.h"
 #include "../scene/TransformComponent.h"
 #include "../asset/Pak.h"
@@ -1876,6 +1877,55 @@ static int LuaCameraGetPriority(lua_State* L) {
     return 1;
 }
 
+// camera.screen_to_world(sx, sy) -> wx, wy. Converts a screen-space
+// pixel (origin top-left, Y down -- ImGui/mouse convention) to a
+// world-space point under the highest-priority enabled camera, using
+// its Transform's local position (not a fully composed world
+// position -- matches transform.get_position()'s own limitation) and
+// zoom. nil camera (none enabled) falls back to origin + zoom 1.
+// Formalizes the manual screenToWorld() every tutorial had to hand-
+// write; only correct when the viewport fills the whole window (the
+// standalone Player), same caveat as those tutorials document.
+static int LuaCameraScreenToWorld(lua_State* L) {
+    ScriptHost* host = HostFromUpvalue(L);
+    Scene* scene = host ? host->BoundScene() : nullptr;
+    const float sx = float(luaL_checknumber(L, 1));
+    const float sy = float(luaL_checknumber(L, 2));
+    NaraGame::Vec3 camPos{0.0f, 0.0f, 0.0f};
+    float zoom = 1.0f;
+    if (scene) {
+        Entity* best = nullptr;
+        int bestPrio = 0;
+        auto walk = [&](auto& self, const std::vector<EntityId>& roots) -> void {
+            std::vector<EntityId> stack(roots.begin(), roots.end());
+            while (!stack.empty()) {
+                EntityId id = stack.back(); stack.pop_back();
+                Entity* e = scene->Get(id);
+                if (!e) continue;
+                for (EntityId childId : e->children) stack.push_back(childId);
+                if (!e->enabled) continue;
+                auto* cam = e->GetComponent<CameraComponent>();
+                if (!cam) continue;
+                if (!best || cam->priority > bestPrio) {
+                    best = e; bestPrio = cam->priority;
+                }
+            }
+        };
+        walk(walk, scene->Roots());
+        if (best) {
+            if (auto* t = best->GetComponent<TransformComponent>()) camPos = t->position;
+            if (auto* cam = best->GetComponent<CameraComponent>()) zoom = std::max(0.01f, cam->zoom);
+        }
+    }
+    const float w = float(NaraGame::Application::Get().GetWindow().Width());
+    const float h = float(NaraGame::Application::Get().GetWindow().Height());
+    const float wx = camPos.x + (sx - w * 0.5f) / zoom;
+    const float wy = camPos.y - (sy - h * 0.5f) / zoom;
+    lua_pushnumber(L, wx);
+    lua_pushnumber(L, wy);
+    return 2;
+}
+
 // camera.get_active() -> str entity name (or "" when no
 // CameraComponent is enabled). Walks the scene + picks the
 // highest-priority enabled CameraComponent; ties break in
@@ -2650,6 +2700,153 @@ static SpriteRendererComponent* FindSpriteRenderer(
     return e->GetComponent<SpriteRendererComponent>();
 }
 
+// Same pattern for TextComponent.
+static TextComponent* FindText(ScriptHost* host, const char* entityName) {
+    if (!host || !host->BoundScene() || !entityName) return nullptr;
+    Entity* e = host->BoundScene()->FindByName(entityName);
+    if (!e) return nullptr;
+    return e->GetComponent<TextComponent>();
+}
+
+// text.set_string / get_string / set_color -- the minimal runtime
+// surface for the Text component (HUD labels, score counters, etc.
+// that need to change at runtime; font/glyph layout stay editor-side,
+// same split as sprite.* leaving GUID swaps to the inspector).
+static int LuaTextSetString(lua_State* L) {
+    auto* t = FindText(HostFromUpvalue(L), luaL_checkstring(L, 1));
+    if (!t) return 0;
+    t->text = luaL_checkstring(L, 2);
+    return 0;
+}
+static int LuaTextGetString(lua_State* L) {
+    auto* t = FindText(HostFromUpvalue(L), luaL_checkstring(L, 1));
+    lua_pushstring(L, t ? t->text.c_str() : "");
+    return 1;
+}
+static int LuaTextSetColor(lua_State* L) {
+    auto* t = FindText(HostFromUpvalue(L), luaL_checkstring(L, 1));
+    if (!t) return 0;
+    t->color = NaraGame::Color{
+        float(luaL_checknumber(L, 2)),
+        float(luaL_checknumber(L, 3)),
+        float(luaL_checknumber(L, 4)),
+        float(luaL_checknumber(L, 5))};
+    return 0;
+}
+static int LuaTextGetColor(lua_State* L) {
+    auto* t = FindText(HostFromUpvalue(L), luaL_checkstring(L, 1));
+    if (!t) {
+        lua_pushnumber(L, 1); lua_pushnumber(L, 1);
+        lua_pushnumber(L, 1); lua_pushnumber(L, 1);
+        return 4;
+    }
+    lua_pushnumber(L, t->color.r);
+    lua_pushnumber(L, t->color.g);
+    lua_pushnumber(L, t->color.b);
+    lua_pushnumber(L, t->color.a);
+    return 4;
+}
+
+// Same pattern for TilemapComponent.
+static TilemapComponent* FindTilemap(ScriptHost* host, const char* entityName) {
+    if (!host || !host->BoundScene() || !entityName) return nullptr;
+    Entity* e = host->BoundScene()->FindByName(entityName);
+    if (!e) return nullptr;
+    return e->GetComponent<TilemapComponent>();
+}
+
+// tilemap.get_tile/set_tile/clear_tile/has_tile -- runtime editing of
+// a Tilemap's sparse cell grid (break a block, grow a bridge, swap a
+// door cell for a floor cell, ...). `cells` is read fresh every frame
+// by both the Editor preview and the Player's render + collision
+// passes (OnRender()/ResolveCollisions() re-walk it each call), so a
+// script writing here takes effect on the very next frame with no
+// extra invalidation step.
+static int LuaTilemapGetTile(lua_State* L) {
+    auto* tm = FindTilemap(HostFromUpvalue(L), luaL_checkstring(L, 1));
+    if (!tm) { lua_pushnil(L); return 1; }
+    const int gx = int(luaL_checkinteger(L, 2));
+    const int gy = int(luaL_checkinteger(L, 3));
+    auto it = tm->cells.find({gx, gy});
+    if (it == tm->cells.end()) { lua_pushnil(L); return 1; }
+    lua_pushinteger(L, it->second);
+    return 1;
+}
+static int LuaTilemapSetTile(lua_State* L) {
+    auto* tm = FindTilemap(HostFromUpvalue(L), luaL_checkstring(L, 1));
+    if (!tm) return 0;
+    const int gx = int(luaL_checkinteger(L, 2));
+    const int gy = int(luaL_checkinteger(L, 3));
+    const int index = int(luaL_checkinteger(L, 4));
+    tm->cells[{gx, gy}] = index;
+    return 0;
+}
+static int LuaTilemapClearTile(lua_State* L) {
+    auto* tm = FindTilemap(HostFromUpvalue(L), luaL_checkstring(L, 1));
+    if (!tm) return 0;
+    const int gx = int(luaL_checkinteger(L, 2));
+    const int gy = int(luaL_checkinteger(L, 3));
+    tm->cells.erase({gx, gy});
+    return 0;
+}
+static int LuaTilemapHasTile(lua_State* L) {
+    auto* tm = FindTilemap(HostFromUpvalue(L), luaL_checkstring(L, 1));
+    lua_pushboolean(L, tm && tm->cells.count({
+        int(luaL_checkinteger(L, 2)), int(luaL_checkinteger(L, 3))}) != 0);
+    return 1;
+}
+
+// tilemap.world_to_cell(entityName, wx, wy) -> gx, gy (or nil if the
+// entity has no Tilemap/Transform, or its cell size resolves to
+// zero). Resolves cell size the same way DrawTilemap() in the Player
+// does: prefer the Tileset asset's cellPixelW/H + its texture's
+// pixelsPerUnit, falling back to the component's own cellPixelW/H
+// against its own `tileset` GUID when it points straight at a texture
+// instead of a .ntileset asset. Rotation is ignored, same
+// simplification scene.find_path's cell-space already makes for
+// rotated tilemaps -- callers rotating terrain should account for it
+// themselves.
+static int LuaTilemapWorldToCell(lua_State* L) {
+    ScriptHost* host = HostFromUpvalue(L);
+    const char* name = luaL_checkstring(L, 1);
+    auto* tm = FindTilemap(host, name);
+    Entity* e = host && host->BoundScene() ? host->BoundScene()->FindByName(name) : nullptr;
+    auto* tr = e ? e->GetComponent<TransformComponent>() : nullptr;
+    if (!tm || !tr) { lua_pushnil(L); return 1; }
+    const float wx = float(luaL_checknumber(L, 2));
+    const float wy = float(luaL_checknumber(L, 3));
+    AssetDatabase* db = host->BoundAssetDatabase();
+    AssetGuid textureGuid = tm->tileset;
+    float cellW = float(tm->cellPixelW);
+    float cellH = float(tm->cellPixelH);
+    if (db) {
+        if (TilesetAsset* ts = db->GetTileset(tm->tileset)) {
+            textureGuid = ts->texture;
+            cellW = float(ts->cellPixelW);
+            cellH = float(ts->cellPixelH);
+        }
+        if (const auto* texEntry = db->FindByGuid(textureGuid)) {
+            TextureImportSettings imp;
+            imp.FromJson(texEntry->importSettings);
+            if (imp.pixelsPerUnit > 0.0f) {
+                cellW /= imp.pixelsPerUnit;
+                cellH /= imp.pixelsPerUnit;
+            }
+        }
+    }
+    cellW *= tr->scale.x;
+    cellH *= tr->scale.y;
+    if (std::abs(cellW) < 1e-6f || std::abs(cellH) < 1e-6f) {
+        lua_pushnil(L);
+        return 1;
+    }
+    const int gx = int(std::floor((wx - tr->position.x) / cellW));
+    const int gy = int(std::floor((wy - tr->position.y) / cellH));
+    lua_pushinteger(L, gx);
+    lua_pushinteger(L, gy);
+    return 2;
+}
+
 // sprite.set_color / get_color / set_alpha / get_alpha /
 // set_sub_sprite / get_sub_sprite / set_flip_x / get_flip_x /
 // set_flip_y / get_flip_y / set_size / get_size / set_order /
@@ -3139,6 +3336,21 @@ static const char* kMathHelpers =
     "  return x1 * x2 + y1 * y2\n"
     "end\n";
 
+// Minimal `ui.*` table -- a button hit-test helper, not a retained-
+// mode widget system. A "button" is just any SpriteRenderer-bearing
+// entity; ui.hit_test(sx, sy) converts the screen-space point (e.g.
+// a mouse click) to world space via camera.screen_to_world and
+// returns whichever entity's sprite rect contains it (via
+// scene.entity_at), same name-or-"" contract as entity_at. Authored
+// in Lua, like the math.* helpers, so it costs no new C++ bindings
+// beyond camera.screen_to_world / scene.entity_at.
+static const char* kUiHelpers =
+    "ui = ui or {}\n"
+    "function ui.hit_test(sx, sy)\n"
+    "  local wx, wy = camera.screen_to_world(sx, sy)\n"
+    "  return scene.entity_at(wx, wy)\n"
+    "end\n";
+
 // Default OnAnimationEvent handler. Mirrors the M6c1 stub format so
 // the Console pane reads the same with or without a vendored Lua;
 // user scripts can later overwrite this global with their own
@@ -3248,6 +3460,29 @@ ScriptHost::ScriptHost() {
     lua_pushlightuserdata(L, this);
     luaL_setfuncs(L, kSpriteApi, 1);
     lua_setglobal(L, "sprite");
+    static const luaL_Reg kTextApi[] = {
+        {"set_string", LuaTextSetString},
+        {"get_string", LuaTextGetString},
+        {"set_color",  LuaTextSetColor},
+        {"get_color",  LuaTextGetColor},
+        {nullptr,      nullptr},
+    };
+    lua_newtable(L);
+    lua_pushlightuserdata(L, this);
+    luaL_setfuncs(L, kTextApi, 1);
+    lua_setglobal(L, "text");
+    static const luaL_Reg kTilemapApi[] = {
+        {"get_tile",      LuaTilemapGetTile},
+        {"set_tile",      LuaTilemapSetTile},
+        {"clear_tile",    LuaTilemapClearTile},
+        {"has_tile",      LuaTilemapHasTile},
+        {"world_to_cell", LuaTilemapWorldToCell},
+        {nullptr,         nullptr},
+    };
+    lua_newtable(L);
+    lua_pushlightuserdata(L, this);
+    luaL_setfuncs(L, kTilemapApi, 1);
+    lua_setglobal(L, "tilemap");
     static const luaL_Reg kInputApi[] = {
         {"is_key_down",       LuaInputIsKeyDown},
         {"is_key_pressed",    LuaInputIsKeyPressed},
@@ -3354,6 +3589,7 @@ ScriptHost::ScriptHost() {
         {"set_priority", LuaCameraSetPriority},
         {"get_priority", LuaCameraGetPriority},
         {"get_active",   LuaCameraGetActive},
+        {"screen_to_world", LuaCameraScreenToWorld},
         {nullptr,        nullptr},
     };
     lua_newtable(L);
@@ -3493,6 +3729,12 @@ ScriptHost::ScriptHost() {
     if (luaL_dostring(L, kMathHelpers) != LUA_OK) {
         const char* err = lua_tostring(L, -1);
         AppendLine(std::string("[lua-error] math helpers: ") +
+                   (err ? err : "<no message>"));
+        lua_pop(L, 1);
+    }
+    if (luaL_dostring(L, kUiHelpers) != LUA_OK) {
+        const char* err = lua_tostring(L, -1);
+        AppendLine(std::string("[lua-error] ui helpers: ") +
                    (err ? err : "<no message>"));
         lua_pop(L, 1);
     }

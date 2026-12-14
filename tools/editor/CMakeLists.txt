@@ -64,6 +64,7 @@ add_executable(NaraGame
     src/scene/LuaComponent.cpp
     src/scene/SplashScreenComponent.cpp
     src/scene/SpriteRendererComponent.cpp
+    src/scene/TextComponent.cpp
     src/scene/TilemapComponent.cpp
     src/scene/TransformComponent.cpp
     src/scripting/ScriptHost.cpp)
@@ -137,12 +138,10 @@ endif()
 set_target_properties(NaraGame PROPERTIES FOLDER "tools")
 
 # ---------------------------------------------------------------------------
-# Optional Lua 5.4 scripting -- vendored sources live in third_party/lua/.
-# Until the user drops the Lua sources in place ScriptHost stays a stub
+# Lua 5.4 scripting -- third_party/lua is a git submodule pinned to the
+# v5.4.7 tag. Without `git submodule update --init` ScriptHost stays a stub
 # (M6c1 behaviour); once lua.h is present we build the core + libs as a
-# small static lib and let ScriptHost.cpp's Lua branch take over. See
-# third_party/lua/README.md for the exact file list the cmake glob below
-# expects.
+# small static lib and let ScriptHost.cpp's Lua branch take over.
 # ---------------------------------------------------------------------------
 set(LUA_DIR ${CMAKE_SOURCE_DIR}/third_party/lua)
 if(EXISTS ${LUA_DIR}/lua.h)

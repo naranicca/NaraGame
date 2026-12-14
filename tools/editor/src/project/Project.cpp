@@ -141,6 +141,28 @@ int Project::LayerPriority(const std::string& name) const {
     return 0;
 }
 
+bool Project::IsYSortLayer(const std::string& name) const {
+    // Same unknown-name fallback as LayerPriority: resolve to the
+    // layer actually used for drawing, then check its flag.
+    std::string resolved = name;
+    bool known = false;
+    for (const std::string& layer : m_sortingLayers) {
+        if (layer == name) { known = true; break; }
+    }
+    if (!known) resolved = "Default";
+    return std::find(m_ySortLayers.begin(), m_ySortLayers.end(), resolved) !=
+           m_ySortLayers.end();
+}
+
+void Project::SetYSortLayer(const std::string& name, bool enabled) {
+    auto it = std::find(m_ySortLayers.begin(), m_ySortLayers.end(), name);
+    if (enabled) {
+        if (it == m_ySortLayers.end()) m_ySortLayers.push_back(name);
+    } else {
+        if (it != m_ySortLayers.end()) m_ySortLayers.erase(it);
+    }
+}
+
 std::string Project::AssetsDir()       const { return m_rootDir + "/Assets"; }
 std::string Project::LibraryDir()      const { return m_rootDir + "/Library"; }
 std::string Project::SettingsDir()     const { return m_rootDir + "/ProjectSettings"; }
@@ -277,6 +299,11 @@ bool Project::WriteProjectJson() const {
         layers.Push(Value::MakeString(l));
     }
     root.Add("sortingLayers", std::move(layers));
+    Value ySortLayers = Value::MakeArray();
+    for (const std::string& l : m_ySortLayers) {
+        ySortLayers.Push(Value::MakeString(l));
+    }
+    root.Add("ySortLayers", std::move(ySortLayers));
     Value clayers = Value::MakeArray();
     for (const std::string& l : m_collisionLayers) {
         clayers.Push(Value::MakeString(l));
@@ -354,6 +381,13 @@ bool Project::ReadProjectJson() {
         if (m_sortingLayers.empty()) m_sortingLayers = DefaultSortingLayers();
     } else {
         m_sortingLayers = DefaultSortingLayers();
+    }
+    m_ySortLayers.clear();
+    const NaraGame::MiniJson::Value* ySortLayers = root.Find("ySortLayers");
+    if (ySortLayers && ySortLayers->IsArray()) {
+        for (const NaraGame::MiniJson::Value& v : ySortLayers->arrayValue) {
+            if (v.IsString()) m_ySortLayers.push_back(v.stringValue);
+        }
     }
     const NaraGame::MiniJson::Value* clayers = root.Find("collisionLayers");
     m_collisionLayers.clear();

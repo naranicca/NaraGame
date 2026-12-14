@@ -77,6 +77,17 @@ public:
 
     static std::vector<std::string> DefaultSortingLayers();
 
+    // Per-layer "Sort by Y" flag. When enabled, sprites/tilemaps on
+    // that layer are ordered by world-space Y position (ascending --
+    // smaller Y draws first/behind) instead of their manual
+    // orderInLayer field, within that layer's draw bucket. Built for
+    // isometric/top-down scenes (Diablo-style depth) so games don't
+    // need a per-frame `sprite.set_order` script to fake depth.
+    // Unknown layer names (same fallback as LayerPriority) report
+    // false.
+    bool IsYSortLayer(const std::string& name) const;
+    void SetYSortLayer(const std::string& name, bool enabled);
+
     // M7c11: Collision layers + the NxN matrix the runtime checks
     // before generating any overlap pair. Layers default to
     // {Default, Player, Enemy, Item} + everything collides; a
@@ -154,6 +165,10 @@ private:
     bool m_defaultFullscreen = false;
     bool m_resizableWindow = true;
     std::vector<std::string> m_sortingLayers = DefaultSortingLayers();
+    // Names of sorting layers with "Sort by Y" enabled. A set rather
+    // than growing m_sortingLayers into a struct -- keeps every
+    // existing SortingLayers() call site (combo boxes, etc.) untouched.
+    std::vector<std::string> m_ySortLayers;
     std::vector<std::string> m_collisionLayers = DefaultCollisionLayers();
     // 2D bit-set indexed by layer pair (i, j) with i <= j. A
     // missing entry is "true" (collide); SetCollisionLayersCollide

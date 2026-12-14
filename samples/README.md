@@ -7,6 +7,7 @@
 | [Nightfall Arena](nightfall-arena/README.md) | 자동 공격 아레나 생존 | 적·투사체 풀, 자동 조준, 경험치, 레벨업 |
 | [Ashen Vale](ashen-vale/README.md) | 아이소메트릭 액션 RPG | 타이틀, 마을 퀘스트, 절차 생성 던전, 전투, 인벤토리, 스킬 트리, 저장 |
 | [Turbo Trails](turbo-trails/README.md) | 의사 3D 카트 레이싱 | 사다리꼴 트랙, 곡선·언덕, 드리프트, AI, 랩, 게임패드 |
+| [Pumpkin Dash](pumpkin-dash/README.md) | 캐릭터 선택 러닝 게임 | 캐릭터 선택, 자동 질주·2단 점프, 구덩이·플랫폼, 적 풀, 무적 아이템, HUD, 하이스코어 저장 |
 
 모든 튜토리얼의 프로젝트명과 에셋명은 예제용 창작 명칭입니다.
 각 폴더의 `Assets`에는 튜토리얼에서 사용하는 독창적인 이미지와 합성

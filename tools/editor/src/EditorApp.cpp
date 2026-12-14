@@ -33,6 +33,7 @@
 #include "scene/LuaComponent.h"
 #include "scene/SplashScreenComponent.h"
 #include "scene/SpriteRendererComponent.h"
+#include "scene/TextComponent.h"
 #include "scene/TilemapComponent.h"
 #include "scene/TransformComponent.h"
 #include "scripting/ScriptHost.h"
@@ -9892,6 +9893,20 @@ private:
                 changed = true;
             }
             ImGui::SameLine();
+            {
+                bool ySort = m_project.IsYSortLayer(layers[i]);
+                if (NGCheckbox("Sort by Y", &ySort)) {
+                    m_project.SetYSortLayer(layers[i], ySort);
+                    m_project.Save();
+                }
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("Order sprites/tilemaps on this layer by "
+                                  "world Y position instead of manual "
+                                  "Order in Layer -- for isometric/top-down "
+                                  "depth (e.g. Diablo-style scenes).");
+            }
+            ImGui::SameLine();
             if (ImGui::SmallButton("Up") && i > 0) moveUp = i;
             ImGui::SameLine();
             if (ImGui::SmallButton("Down") &&
@@ -12464,6 +12479,8 @@ private:
             DrawSplashScreenEditor(entity, *sp);
         } else if (auto* lc = dynamic_cast<SceneEditor::LuaComponent*>(comp)) {
             DrawLuaComponentEditor(entity, *lc);
+        } else if (auto* tx = dynamic_cast<SceneEditor::TextComponent*>(comp)) {
+            DrawTextEditor(entity, *tx);
         } else {
             ImGui::TextDisabled("(no inspector yet for %s)", comp->TypeName());
         }
@@ -14351,6 +14368,99 @@ private:
         }
     }
 
+    // Minimal text component inspector. The font picker lists every
+    // Texture asset (same pool as SpriteRenderer's Sprite picker) --
+    // any sliced sprite sheet works as a font as long as its
+    // sub-sprites are named by decimal ASCII code (see TextComponent.h).
+    void DrawTextEditor(SceneEditor::Entity& /*entity*/,
+                        SceneEditor::TextComponent& t) {
+        bool changed = false;
+        std::string current = "(none)";
+        if (t.font.IsValid()) {
+            if (const auto* e = m_assetDb.FindByGuid(t.font)) {
+                current = e->relPath;
+            } else {
+                current = t.font.ToString();
+            }
+        }
+        if (SmallBeginCombo("Font", current.c_str())) {
+            if (ImGui::Selectable("(none)", !t.font.IsValid())) {
+                UndoSnapshot();
+                t.font = SceneEditor::AssetGuid{};
+                changed = true;
+            }
+            for (const SceneEditor::AssetEntry& a : m_assetDb.Entries()) {
+                if (a.typeName != "Texture") continue;
+                const bool sel = (a.guid == t.font);
+                if (ImGui::Selectable(a.relPath.c_str(), sel)) {
+                    UndoSnapshot();
+                    t.font = a.guid;
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "%s", t.text.c_str());
+        if (ImGui::InputText("Text", buf, sizeof(buf))) {
+            t.text = buf;
+            changed = true;
+        }
+        if (ImGui::IsItemActivated()) UndoSnapshot();
+        float col[4] = { t.color.r, t.color.g, t.color.b, t.color.a };
+        if (ImGui::ColorEdit4("Color", col)) {
+            t.color = { col[0], col[1], col[2], col[3] };
+            changed = true;
+        }
+        if (ImGui::IsItemActivated()) UndoSnapshot();
+        float gs[2] = { t.glyphSize.x, t.glyphSize.y };
+        if (ImGui::DragFloat2("Glyph Size", gs, 0.01f, 0.01f, 100.0f)) {
+            t.glyphSize = { gs[0], gs[1] };
+            changed = true;
+        }
+        if (ImGui::IsItemActivated()) UndoSnapshot();
+        if (ImGui::DragFloat("Spacing", &t.spacing, 0.005f, -1.0f, 10.0f)) {
+            changed = true;
+        }
+        if (ImGui::IsItemActivated()) UndoSnapshot();
+        const char* aligns[] = { "Left", "Center", "Right" };
+        int alignIdx = int(t.align);
+        if (ImGui::Combo("Align", &alignIdx, aligns, 3)) {
+            UndoSnapshot();
+            t.align = SceneEditor::TextAlign(alignIdx);
+            changed = true;
+        }
+        const auto& layers = m_project.SortingLayers();
+        const bool currentInList = std::find(layers.begin(), layers.end(),
+                                              t.sortingLayer) != layers.end();
+        if (SmallBeginCombo("Sorting Layer", t.sortingLayer.c_str())) {
+            if (!currentInList && !t.sortingLayer.empty()) {
+                if (ImGui::Selectable((t.sortingLayer + "  (orphan)").c_str(),
+                                      true)) {
+                    // No-op; clicking the orphan keeps it.
+                }
+                ImGui::Separator();
+            }
+            for (const std::string& l : layers) {
+                const bool sel = (l == t.sortingLayer);
+                if (ImGui::Selectable(l.c_str(), sel)) {
+                    UndoSnapshot();
+                    t.sortingLayer = l;
+                    changed = true;
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (SpinDragInt("Order in Layer", &t.orderInLayer, 0.2f,
+                        -1000, 1000)) {
+            changed = true;
+        }
+        if (changed) {
+            m_scene.MarkDirty();
+            UpdateWindowTitle();
+        }
+    }
+
     // --- 2D viewport ------------------------------------------------------
     //
     // The viewport is drawn entirely with ImGui's DrawList for M1: we
@@ -15529,13 +15639,15 @@ private:
         // they want. Markers are editor-only visuals -- they're not in
         // the sorted list and draw after everything so they stay
         // clickable.
-        enum class Kind { Sprite, Tilemap };
+        enum class Kind { Sprite, Tilemap, Text };
         struct SortKey {
             Kind   kind;
             int    layerPrio;
             int    order;
             size_t traversal;
             SceneEditor::EntityId id;
+            bool   ySort;
+            float  worldY;
         };
         std::vector<SortKey> drawList;
         std::vector<SceneEditor::EntityId> markers;
@@ -15545,25 +15657,46 @@ private:
             if (!e || !e->enabled) continue;
             const auto* tm  = e->GetComponent<SceneEditor::TilemapComponent>();
             const auto* spr = e->GetComponent<SceneEditor::SpriteRendererComponent>();
+            const auto* txt = e->GetComponent<SceneEditor::TextComponent>();
             const bool hasTm  = tm  && tm->tileset.IsValid();
             const bool hasSpr = spr && spr->sprite.IsValid();
+            const bool hasTxt = txt && !txt->text.empty();
             if (hasTm) {
                 drawList.push_back({
                     Kind::Tilemap,
                     m_project.LayerPriority(tm->sortingLayer),
-                    tm->orderInLayer, i, ids[i]});
+                    tm->orderInLayer, i, ids[i],
+                    m_project.IsYSortLayer(tm->sortingLayer),
+                    EntityWorldPos(*e).y});
             }
             if (hasSpr) {
                 drawList.push_back({
                     Kind::Sprite,
                     m_project.LayerPriority(spr->sortingLayer),
-                    spr->orderInLayer, i, ids[i]});
+                    spr->orderInLayer, i, ids[i],
+                    m_project.IsYSortLayer(spr->sortingLayer),
+                    EntityWorldPos(*e).y});
             }
-            if (!hasTm && !hasSpr) markers.push_back(ids[i]);
+            if (hasTxt) {
+                drawList.push_back({
+                    Kind::Text,
+                    m_project.LayerPriority(txt->sortingLayer),
+                    txt->orderInLayer, i, ids[i],
+                    m_project.IsYSortLayer(txt->sortingLayer),
+                    EntityWorldPos(*e).y});
+            }
+            if (!hasTm && !hasSpr && !hasTxt) markers.push_back(ids[i]);
         }
         std::sort(drawList.begin(), drawList.end(),
                   [](const SortKey& a, const SortKey& b) {
                       if (a.layerPrio != b.layerPrio) return a.layerPrio < b.layerPrio;
+                      // Sort-by-Y layers order by world Y (ascending --
+                      // smaller Y, further back, draws first) instead of
+                      // the manual Order in Layer field.
+                      if (a.ySort && b.ySort) {
+                          if (a.worldY != b.worldY) return a.worldY < b.worldY;
+                          return a.traversal < b.traversal;
+                      }
                       if (a.order     != b.order)     return a.order     < b.order;
                       return a.traversal < b.traversal;
                   });
@@ -15581,6 +15714,11 @@ private:
                 if (const auto* tm =
                         e->GetComponent<SceneEditor::TilemapComponent>()) {
                     DrawTilemapEntity(dl, *e, *tm, panelMin, panelSize, sel);
+                }
+            } else if (k.kind == Kind::Text) {
+                if (const auto* txt =
+                        e->GetComponent<SceneEditor::TextComponent>()) {
+                    DrawTextEntity(dl, *e, *txt, c, sel);
                 }
             } else {
                 if (const auto* spr =
@@ -16606,6 +16744,97 @@ private:
             dl->AddText(ImVec2{minX, maxY + 2.0f},
                         IM_COL32(220, 220, 220, 255),
                         e.name.c_str());
+        }
+    }
+
+    // Finds the sub-sprite named by a character's decimal ASCII code
+    // (TextComponent's glyph-naming convention) inside a font atlas's
+    // sprite sheet. Returns nullptr when the atlas has no matching
+    // glyph slice.
+    const SceneEditor::SubSprite* FindGlyphSprite(
+            const SceneEditor::TextureImportSettings& imp, char ch) const {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "%d", int(static_cast<unsigned char>(ch)));
+        for (const SceneEditor::SubSprite& s : imp.spriteSheet.sprites) {
+            if (s.name == buf) return &s;
+        }
+        return nullptr;
+    }
+
+    void DrawTextEntity(ImDrawList* dl,
+                        const SceneEditor::Entity& e,
+                        const SceneEditor::TextComponent& txt,
+                        const ImVec2& c, bool selected) {
+        NaraGame::RHITexture* tex =
+            m_assetDb.GetTexture(GetDevice(), txt.font);
+        if (!tex || txt.text.empty()) {
+            DrawMarkerEntity(dl, e, c, selected);
+            return;
+        }
+        SceneEditor::TextureImportSettings imp;
+        if (const auto* entry = m_assetDb.FindByGuid(txt.font)) {
+            imp.FromJson(entry->importSettings);
+        }
+        const auto* trans = e.GetComponent<SceneEditor::TransformComponent>();
+        const float rotDeg = trans ? trans->rotation : 0.0f;
+        const float rotRad = rotDeg * 3.14159265358979323846f / 180.0f;
+        const float cosR = std::cos(rotRad);
+        const float sinR = std::sin(rotRad);
+        const float scaleX = trans ? trans->scale.x : 1.0f;
+        const float scaleY = trans ? trans->scale.y : 1.0f;
+        const float z = m_viewCam.zoom;
+        auto Project = [&](float wx, float wy) {
+            wx *= scaleX;
+            wy *= scaleY;
+            const float rx = cosR * wx - sinR * wy;
+            const float ry = sinR * wx + cosR * wy;
+            return ImVec2{c.x + rx * z, c.y - ry * z};
+        };
+        const int n = int(txt.text.size());
+        const float cellW = txt.glyphSize.x + txt.spacing;
+        const float totalW = n * txt.glyphSize.x + (n - 1) * txt.spacing;
+        float shift = 0.0f;
+        if (txt.align == SceneEditor::TextAlign::Center) shift = -totalW * 0.5f;
+        else if (txt.align == SceneEditor::TextAlign::Right) shift = -totalW;
+        const ImU32 tint = ColorToImU32(txt.color);
+        const ImTextureID texId =
+            static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(
+                tex->GetNativeView()));
+        const bool filterPushed = PushTextureFilter(dl, txt.font);
+        for (int i = 0; i < n; ++i) {
+            const SceneEditor::SubSprite* g = FindGlyphSprite(imp, txt.text[i]);
+            if (!g) continue;
+            const float u0 = float(g->x) / float(tex->Width());
+            const float v0 = float(g->y) / float(tex->Height());
+            const float u1 = float(g->x + g->w) / float(tex->Width());
+            const float v1 = float(g->y + g->h) / float(tex->Height());
+            const float cellLeft = shift + i * cellW;
+            const float wL = cellLeft;
+            const float wR = cellLeft + txt.glyphSize.x;
+            const float wB = -txt.glyphSize.y * 0.5f;
+            const float wT =  txt.glyphSize.y * 0.5f;
+            const ImVec2 pTL = Project(wL, wT);
+            const ImVec2 pTR = Project(wR, wT);
+            const ImVec2 pBR = Project(wR, wB);
+            const ImVec2 pBL = Project(wL, wB);
+            dl->AddImageQuad(texId, pTL, pTR, pBR, pBL,
+                             ImVec2{u0, v0}, ImVec2{u1, v0},
+                             ImVec2{u1, v1}, ImVec2{u0, v1}, tint);
+        }
+        PopTextureFilter(dl, filterPushed);
+        if (selected) {
+            const ImVec2 pTL = Project(shift, txt.glyphSize.y * 0.5f);
+            const ImVec2 pTR = Project(shift + totalW, txt.glyphSize.y * 0.5f);
+            const ImVec2 pBR = Project(shift + totalW, -txt.glyphSize.y * 0.5f);
+            const ImVec2 pBL = Project(shift, -txt.glyphSize.y * 0.5f);
+            const ImVec2 pts[5] = { pTL, pTR, pBR, pBL, pTL };
+            dl->AddPolyline(pts, 5, IM_COL32(255, 220, 60, 255),
+                            ImDrawFlags_None, 2.0f);
+        }
+        if (!m_standalone && !m_gameViewRendering) {
+            const ImVec2 below = Project(shift, -txt.glyphSize.y * 0.5f);
+            dl->AddText(ImVec2{below.x, below.y + 2.0f},
+                        IM_COL32(220, 220, 220, 255), e.name.c_str());
         }
     }
 

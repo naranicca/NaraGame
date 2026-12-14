@@ -1612,6 +1612,13 @@ BoxCollider(= 고정 블록)이고, 플레이어가 부딪히면 블록 쪽 스�
 > "플레이어가 블록보다 충분히 아래에 있고 수평으로 겹친다"는
 > 위치 관계로 판별하는 것이 안정적입니다.
 
+> **벽돌 하나하나를 엔티티로 둘 필요가 있을까?** 아래 21.1은 벽돌마다
+> 별도 엔티티 + SpriteRenderer + BoxCollider + Script를 붙이는
+> 전통적인 방식입니다. 지면(`Ground`) Tilemap에 촘촘히 박힌 벽돌 벽처럼
+> 개수가 많고 전부 똑같이 동작해도 된다면, 엔티티를 늘리지 않고
+> `Ground`의 해당 칸만 지우는 쪽이 더 간단합니다 — 21.3에서 같은
+> `tilemap.*` API로 다시 구현합니다.
+
 ### 21.1 벽돌 (깨지는 블록)
 
 1. `Assets/Sprites/brick.png` 를 임포트합니다 (Pivot: Center,
@@ -1723,7 +1730,73 @@ function `SurpriseBlock`. 블록마다 대응하는 `_Item` 엔티티를 하나�
 `Player_TriggerEnter` 에서 `state.lives = state.lives + 1` 처럼
 원하는 보상으로 처리하면 됩니다.
 
-### 21.3 실행해 보기
+### 21.3 Tilemap 기반 깨지는 지면 (대안)
+
+21.1의 벽돌은 엔티티 하나당 하나씩 손으로 배치합니다. 3장에서 그린
+`Ground` Tilemap 자체의 일부를 깨지게 만들고 싶다면 — 예를 들어
+지면에 촘촘히 박힌 벽돌 벽을 그렸는데 그 벽돌들이 전부 똑같이
+동작해도 된다면 — 엔티티를 따로 두지 않고 `tilemap.*` 로 그 칸만
+지우는 쪽이 더 간단합니다.
+
+1. Tile Palette에서 벽돌로 쓸 셀을 고르고, 뷰포트에서 `Ground`에
+   그 셀을 몇 칸 그립니다 (3.5절과 동일한 방법).
+2. 그 타일의 **인덱스**를 확인합니다 — 뷰포트에서 그려진 셀에 마우스를
+   올리면 `Tile (gx, gy) #N` 툴팁이 뜨고, Tile Palette 패널 하단에도
+   `active tile: N` 으로 현재 선택된 인덱스가 보입니다. 이 `N` 을
+   스크립트의 `BRICK_TILE` 상수로 적어 둡니다.
+3. `Ground` 엔티티에 **Add Component... → Script**: Script
+   `Scripts/BreakableGround.lua`, Entry function `Ground` (8장에서
+   `Player.lua` 를 `Player` 로 등록한 것과 같은 패턴 -- 다른 스크립트의
+   전역 함수와 이름이 절대 겹치지 않습니다).
+
+`Assets/Scripts/BreakableGround.lua`:
+
+```lua
+-- Assets/Scripts/BreakableGround.lua
+-- Ground Tilemap에서 BRICK_TILE 인덱스로 칠해진 칸을, 플레이어가
+-- 아래에서 머리로 치면 지워 버린다. 21.1의 Brick.lua와 똑같은
+-- "아래에서 쳤는가" 판별을 쓰지만, 엔티티를 부수는 대신 타일 셀을
+-- 지운다 -- 벽돌 숫자가 몇 개든 엔티티는 Ground 하나뿐이다.
+
+local BRICK_TILE = 5 -- Tile Palette에서 확인한 실제 인덱스로 바꿀 것
+
+function Ground_CollisionEnter(self, other)
+  if other ~= "Player" then return end
+
+  local px, py = transform.get_position(other)
+  -- 플레이어 발밑에서 살짝 위, 머리가 닿았을 법한 지점을 찾는다.
+  local gx, gy = tilemap.world_to_cell("Ground", px, py + 0.5)
+  if tilemap.get_tile("Ground", gx, gy) ~= BRICK_TILE then return end
+
+  tilemap.clear_tile("Ground", gx, gy)
+  state.score = (state.score or 0) + 50
+  audio.play("Sounds/break.wav", 0.9)
+
+  if scene.find("BrickDust") then
+    local wx = (gx + 0.5) -- 1 unit/cell 기준. Cell Pixels가 PPU와
+    local wy = (gy + 0.5) -- 다르면 3.2의 cellPixelW/H 와 같은 비율로 조정.
+    transform.set_position("BrickDust", wx, wy, 0)
+    particle.emit("BrickDust", 12)
+  end
+end
+```
+
+`Ground_CollisionEnter` 는 `Ground` 가 다른 누구와 부딪혀도 불리므로
+`other ~= "Player"` 로 걸러냅니다. 21.1의 `hitFromBelow` 처럼 정밀한
+위치 판정 대신 `world_to_cell` 로 바로 칸을 찾는 이유는, Tilemap
+충돌은 셀 단위라 플레이어가 어느 칸에 부딪혔는지가 곧 "어디를 깼는가"
+이기 때문입니다 — 셀보다 더 세밀한 판정은 필요 없습니다.
+
+> **엔티티 방식(21.1) vs 타일 방식(21.3), 언제 뭘 쓰나.** 벽돌마다
+> 다른 연출(각기 다른 점수, 터지는 파티클 위치, 가끔 아이템이 나오는
+> 특별한 벽돌)을 주고 싶다면 엔티티 방식이 맞습니다 — 엔티티마다
+> 자기만의 상태와 컴포넌트를 가질 수 있으니까요. 반대로 "이 지면
+> 구간은 다 똑같이 부서진다"처럼 지면의 일부가 사라지기만 하면
+> 된다면 타일 방식이 엔티티 수를 하나도 늘리지 않고 더 간단합니다.
+> 두 방식을 섞어도 됩니다 — 특별한 벽돌 몇 개만 21.1처럼 엔티티로
+> 두고, 나머지 평범한 벽돌 벽은 21.3처럼 Tilemap 셀로 채우는 식으로.
+
+### 21.4 실행해 보기
 
 Play를 켜고:
 
@@ -1734,6 +1807,11 @@ Play를 켜고:
   아무 일도 일어나지 않습니다.
 * 옆에서 걸어가 부딪히거나 블록 위에 올라서는 것으로는 발동하지
   않는 것도 확인해 보세요 — `hitFromBelow` 의 위치 판별 덕분입니다.
+* 21.3을 따라했다면: `Ground`에 그려 둔 `BRICK_TILE` 칸 아래에서
+  점프해 머리로 치면 그 칸이 사라지고, 지면에 구멍이 뚫린 채로
+  남아 있는지 확인해 보세요 (씬을 다시 로드하면 `.nscene`에 저장된
+  원래 모습으로 돌아옵니다 -- `tilemap.*` 은 문서에 적힌 대로
+  메모리상의 변경이라 영구 저장되지 않습니다).
 
 ---
 
@@ -1780,6 +1858,19 @@ Play를 켜고:
 | `sprite.set_flip_x(e, bool)` / `set_flip_y(e, bool)` (+get) | |
 | `sprite.set_size(e, w, h)` / `get_size(e)` | |
 | `sprite.set_order(e, n)` / `get_order(e)` | |
+
+### tilemap.*
+
+21.3에서 쓴 런타임 타일 편집 API. `e`는 `Tilemap` 컴포넌트가 붙은
+엔티티 이름(튜토리얼에서는 `"Ground"`).
+
+| 함수 | 반환 |
+|---|---|
+| `tilemap.get_tile(e, gx, gy)` | 타일 인덱스 또는 `nil` |
+| `tilemap.set_tile(e, gx, gy, index)` | — |
+| `tilemap.clear_tile(e, gx, gy)` | — |
+| `tilemap.has_tile(e, gx, gy)` | bool |
+| `tilemap.world_to_cell(e, wx, wy)` | gx, gy 또는 `nil` |
 
 ### animator.*
 

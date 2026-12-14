@@ -165,6 +165,92 @@ covers those and runtime scripts rarely need to touch either.
 | `sprite.set_order(entity, n)`          | -       |
 | `sprite.get_order(entity)`             | int     |
 
+#### Sort by Y
+
+**Window > Sorting Layers...** has a **Sort by Y** checkbox per
+layer. A SpriteRenderer/Tilemap/Text on a Y-sort layer draws ordered
+by world-space Y position (ascending -- smaller Y, further back,
+draws first) instead of its manual `orderInLayer` field; entities on
+different layers still sort by layer first, same as always.
+
+This targets isometric/top-down depth (e.g. a Diablo-style scene,
+or Ashen Vale's dungeon view) that previously needed a per-frame
+`sprite.set_order(entity, (tx + ty) * 10)` workaround in every such
+tutorial's script. With Sort by Y enabled on that layer, the entity
+just needs a normal Transform -- no script-driven reordering at all.
+
+### `text.*`
+
+Reads and writes `TextComponent` -- a minimal bitmap-font text
+renderer for HUD labels, score counters, dialogue, etc. Attach it the
+same way as any other component:
+
+```lua
+scene.add_component("ScoreLabel", "Text")
+```
+
+A `Text` component draws one quad per character, each sourced from a
+named sub-sprite on its `font` texture (any regular sprite sheet,
+sliced in the Sprite Editor like a tileset). The sub-sprite name for
+a character is its **decimal ASCII code** -- e.g. slice a cell named
+`"65"` for `'A'`, `"48"` for `'0'`, `"32"` for a space. A character
+with no matching sub-sprite is skipped but still advances the cursor,
+so a partially-sliced atlas doesn't collapse the rest of the string
+onto one spot. `font`, `glyphSize`, `spacing`, `align`
+(Left/Center/Right), `sortingLayer`, and `orderInLayer` are
+inspector-only (same split as `sprite.*` leaving GUID/layout fields
+to the editor); only the fields a HUD actually needs to change at
+runtime get Lua bindings:
+
+| Function | Returns |
+| -------- | ------- |
+| `text.set_string(entity, str)` | -       |
+| `text.get_string(entity)`      | str     |
+| `text.set_color(entity, r, g, b, a)` | -  |
+| `text.get_color(entity)`       | r, g, b, a |
+
+This is intentionally not a general UI/layout system -- no word-wrap,
+no rich text, no 9-slice panels, just the "at least one text
+component" building block for score/HUD labels. See also `ui.*`
+below for a button hit-test helper you can pair it with.
+
+### `tilemap.*`
+
+Runtime editing of a `Tilemap`'s cell grid -- break a block, carve a
+tunnel, swap a door cell for a floor cell, grow a bridge tile by tile.
+`cells` is a sparse `(gx, gy) -> tile index` map and both the renderer
+and the physics pass re-walk it fresh every frame/sub-step, so a
+script writing here takes effect on the very next frame with no
+separate "rebuild" or "dirty" call needed -- the per-tile collider
+(see below) updates right along with the visual.
+
+| Function | Returns | Notes |
+| -------- | ------- | ----- |
+| `tilemap.get_tile(entity, gx, gy)`       | int or `nil` | `nil` when the cell is empty (no tile painted there). |
+| `tilemap.set_tile(entity, gx, gy, index)` | -           | Paints/overwrites the cell with a tile index (row-major into the tileset's texture grid). |
+| `tilemap.clear_tile(entity, gx, gy)`      | -           | Removes the cell -- same as "no tile here" (`get_tile` then returns `nil`, and its synthesised collider, if any, disappears). |
+| `tilemap.has_tile(entity, gx, gy)`        | bool        | `true` when the cell has a tile painted, regardless of its collision flags. |
+| `tilemap.world_to_cell(entity, wx, wy)`   | gx, gy or `nil` | Converts a world point into this Tilemap's grid indices, accounting for the entity's Transform position/scale and the tileset's cell size. `nil` when the entity has no Tilemap/Transform or its cell size resolves to zero. Rotation is ignored, same simplification `scene.find_path`'s cell-space already makes for rotated tilemaps. |
+
+A classic "break the block under the player" platformer pattern:
+
+```lua
+function Player_OnCollisionEnter(entity, other)
+    if other ~= "Ground" then return end
+    local px, py = transform.get_position(entity)
+    local gx, gy = tilemap.world_to_cell("Ground", px, py - 0.6)
+    if tilemap.has_tile("Ground", gx, gy) then
+        tilemap.clear_tile("Ground", gx, gy)
+        particle.emit("BreakPuff")
+    end
+end
+```
+
+Cell edits are in-memory only -- they don't write back to the
+`.nscene` file, matching every other runtime-mutated field (`sprite.*`,
+`text.*`, `transform.*`). A level that should start pre-broken needs
+that baked into the saved scene instead.
+
 ### `input.*`
 
 Routes through ImGui's already-collected input. Key names are
@@ -439,6 +525,17 @@ Transform position + the viewport zoom to the component's
 | `camera.set_priority(entity, p)`       | bool | Higher wins; ties break in scene-traversal order. |
 | `camera.get_priority(entity)`          | int or `nil` |
 | `camera.get_active()`                  | str | Name of the highest-priority enabled CameraComponent entity. `""` when none. |
+| `camera.screen_to_world(sx, sy)`       | wx, wy | Converts a screen-space pixel (origin top-left, Y down -- mouse/ImGui convention) to a world point under the active camera. |
+
+`screen_to_world` formalizes the manual `screenToWorld()` helper
+earlier tutorials had to hand-write (`cx + (sx - w/2) / zoom`,
+`cy - (sy - h/2) / zoom`). Same caveat those tutorials document: it's
+only correct when the viewport fills the whole window, i.e. the
+standalone Player (`game.exe`) -- the editor's docked Game View panel
+is usually smaller than the window, so clicks there won't line up.
+Also note it reads the camera entity's local Transform position, not
+a fully composed world position, same limitation as
+`transform.get_position`.
 
 Typical patterns:
 
@@ -455,6 +552,37 @@ Typical patterns:
 - **Screen shake**: drive the camera entity's Transform with
   a damped random offset in `OnUpdate`; the viewport tracks
   every nudge.
+
+### `ui.*`
+
+A minimal button hit-test helper -- not a retained-mode widget
+system. A "button" is just any `SpriteRenderer`-bearing entity; there
+is no dedicated Button component.
+
+| Function | Returns |
+| -------- | ------- |
+| `ui.hit_test(sx, sy)` | str (entity name, or `""` when nothing was hit) |
+
+Implemented in Lua as `camera.screen_to_world` followed by
+`scene.entity_at` -- the same composition a click-to-select title
+screen (see the `Pumpkin Dash` tutorial) used to write out by hand:
+
+```lua
+function Title_Update(entity, dt)
+    if input.is_mouse_pressed(0) then
+        local sx, sy = input.mouse_position()
+        local hit = ui.hit_test(sx, sy)
+        if hit == "StartButton" then
+            scene.load("Scenes/Game.nscene")
+        end
+    end
+end
+```
+
+`input.mouse_position()` returns the same screen-space coordinates
+`ui.hit_test` expects. Same viewport caveat as `camera.screen_to_world`
+applies: test clicks against the built Player, not the editor's Game
+View panel.
 
 ### `scene.*`
 
@@ -491,7 +619,7 @@ strings: `"Transform"`, `"SpriteRenderer"`, `"Tilemap"`,
 `"Animator"`, `"Script"`, `"BoxCollider"`, `"CircleCollider"`,
 `"CapsuleCollider"`, `"PolygonCollider"`, `"EdgeCollider"`,
 `"Rigidbody2D"`, `"AudioSource"`, `"AudioListener"`,
-`"ParticleSystem"`, `"Camera"`.
+`"ParticleSystem"`, `"Camera"`, `"Text"`.
 
 ### Physics components
 
@@ -892,7 +1020,7 @@ so a runaway delta won't blow the source voice.
 | **REPL** | Console pane bottom row. Single-line Lua; Up/Down history. |
 | **Edit > Reload Scripts** | Force re-scan + reload every Script asset. |
 | **File watcher** | Polls `last_write_time` every 1 s; covers Script + Animation + AnimatorController + Texture + Tileset + Autotile. |
-| **Window > Sorting Layers...** | Edit the SpriteRenderer draw order layers (rename / add / reorder). |
+| **Window > Sorting Layers...** | Edit the SpriteRenderer/Tilemap/Text draw order layers (rename / add / reorder) and toggle **Sort by Y** per layer. |
 | **Window > Collision Matrix...** | Edit collision layers + the NxN collide/skip matrix. |
 | **Window > Audio Mixer...** | Master / SFX / Music bus sliders + Reverb (Wet) send. Live-applied to the engine + persisted into `ProjectSettings/project.json` under `audioMixer` (M8c12 / M8c13). |
 | **File > Set Current Scene as Main** | Writes the open scene's `Assets/`-relative path into `project.json.mainScene` (M9c12). The packaged game.exe boots into this scene when launched with no `--scene` argument. |
@@ -932,12 +1060,24 @@ read it via `transform.get_rotation`).
   reloads.
 - Sprite GUID swaps + draw mode + sorting layer aren't in the
   `sprite.*` table; use the inspector instead.
+- `Text` is a minimal bitmap-font renderer (one quad per glyph,
+  ASCII-code-named sub-sprites), not a general UI/layout system --
+  no word-wrap, no rich text, no 9-slice panels, no retained-mode
+  widgets. `ui.hit_test` is a hit-test helper, not a button
+  component; a "button" is just a SpriteRenderer entity you test
+  clicks against yourself.
 - `entity_at` returns one entity. A future `entities_at(x, y)`
   could return the full overlap list when the use case shows up.
 - Custom components (beyond Transform / SpriteRenderer / Tilemap /
   Animator / Script / BoxCollider / CircleCollider / Rigidbody2D)
   aren't registered yet; `add_component` only works for the
   built-in set.
+- `tilemap.*` edits are in-memory only -- they never write back to
+  the `.nscene` file, so a broken/placed tile doesn't survive a
+  scene reload unless the script also drives a save/checkpoint
+  system. `set_tile` doesn't validate the index against the
+  tileset's actual column/row count either; an out-of-range index
+  just renders nothing (same as painting it from the editor would).
 - Scene + Prefab files don't hot-reload through the M6c24 watcher
   -- the data flow is too entangled with the editor's live state
   (selection, undo stack, runtime ScriptComponent flags) for a
